@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "latest_version": "2.2.0",
-  "release_url": "https://github.com/briqt/my-agent-browser/releases/tag/v2.2.0",
-  "notice_id": "v2.2.0-user-dir-config",
-  "notice": "v2.2.0 配置只从用户目录读取（移除 --dev-config，测试隔离改用 MY_AGENT_BROWSER_HOME），并精简了 skill description。运行 npm i -g github:briqt/my-agent-browser --install-links 与 npx skills add briqt/my-agent-browser -g -y 升级。"
+  "latest_version": "2.3.0",
+  "release_url": "https://github.com/briqt/my-agent-browser/releases/tag/v2.3.0",
+  "notice_id": "v2.3.0-mcp-117-reliability",
+  "notice": "v2.3.0 升级内置 chrome-devtools-mcp 至 1.17.0（默认关闭抢焦点的 DevTools comments，共 51 工具），修复超时/中断导致的 in-flight 计数永久泄漏与 status/stop 忙碌误报，导航失败改为非零退出并将默认导航/RPC 超时提至 30s/110s，支持 eval --source-path - 与逗号分隔枚举参数。运行 npm i -g github:briqt/my-agent-browser --install-links 与 npx skills add briqt/my-agent-browser -g -y 升级。"
 }
