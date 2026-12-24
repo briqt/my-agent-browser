@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-blue)]()
 
-面向 AI Agent 的隐身、受管 Chrome DevTools **独立 CLI + Skill**（内置绑定实测 [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) **1.13.0**）。
+面向 AI Agent 的隐身、受管 Chrome DevTools **独立 CLI + Skill**（内置绑定实测 [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) **1.17.0**）。
 
 **[English](README.md)**
 
@@ -23,12 +23,12 @@
 - **标签页 `owner` 归属锁**（`--owner <name>` 或 `MY_AGENT_BROWSER_OWNER`）：支持按归属锁定标签页；通过 `pages` / `status`（`canStopSafely`）查看活跃占用者，防止跨 Agent 误改他人标签页或强关共享浏览器。
 - **新建标签页一律后台打开**：`open` 始终在后台打开，不抢占桌面窗口焦点。
 - **按需启动 + 空闲自动回收**（`browser.idleTimeout`）：不用不启，默认空闲 `"30m"` 自动关闭受管 Chrome 与守护进程（设为 `"never"` 或 `0` 可永不自动关闭）。直连外部浏览器（`browserUrl`，同时支持 `http://` 与 `ws://`）模式下绝不关闭外部浏览器。
-- **故障自愈**：崩溃探测重拉 Chrome、清理残留 `SingletonLock`、引擎状态过期热替换且绝不静默重放副作用动作。
+- **故障自愈**：崩溃探测重拉 Chrome、清理残留 `SingletonLock`（不动仍在运行的浏览器的锁）、引擎状态过期热替换且绝不静默重放副作用动作。
 
-### 3. 顺手的高频短命令 + 50 个原生 DevTools 工具开箱即用
+### 3. 顺手的高频短命令 + 原生 DevTools 工具开箱即用
 - 高频操作极简统一：`open --raw`、`pages`、`goto`、`snap`、`shot --raw`、`click`、`click-at`、`fill`、`fill-form`、`wait-for`、`eval --raw`、`console`、`network`、`logpoints`。
 - 补齐官方 CLI 缺口：补回 `fill-form` 与 `wait-for`、统一 `<pageId>` 参数顺序、`shot` 自动存盘不倾倒 base64、离线 `<tool> --help` 秒查参数。
-- **50 个原生工具零配置全开**：在 CLI 零上下文开销下，默认直接开放 `mock_network`、`remove_network_mock`、`configure_webauthn`、`click_at`、`lighthouse_audit`、`set_logpoints`、`performance_start_trace`、`emulate`、`screencast_start` 以及 `take_heapsnapshot` + 全部 13 个离线堆快照深度分析工具。
+- **原生工具零配置全开**（用 `my-agent-browser tools` 查看清单）：在 CLI 零上下文开销下，默认直接开放 `mock_network`、`remove_network_mock`、`configure_webauthn`、`click_at`、`lighthouse_audit`、`set_logpoints`、`performance_start_trace`、`emulate`、`screencast_start` 以及 `take_heapsnapshot` + 全部离线堆快照深度分析工具。
 
 ## 安装
 
@@ -56,11 +56,13 @@ my-agent-browser doctor --json
 ID=$(my-agent-browser open "https://example.com" --owner agent-1 --raw)
 my-agent-browser pages
 my-agent-browser snap "$ID"
-my-agent-browser eval "$ID" "() => document.title" --raw
+my-agent-browser eval "$ID" "() => document.title" --owner agent-1 --raw
 my-agent-browser shot "$ID" /tmp/example.png
 my-agent-browser status
 my-agent-browser close-page "$ID" --owner agent-1
 ```
+
+用 `--owner` 打开标签页后，之后每条会改动它的命令（包括 `eval` 和 `goto`）都要带同一个 `--owner`。
 
 ## 核心配置项
 

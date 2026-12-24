@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
 
 const {
   parseIdleTimeout,
@@ -17,6 +18,9 @@ const {
 const {
   buildChromeArgs,
   buildMcpArgs,
+  mergeFeatureFlags,
+  findProfileHolder,
+  clearStaleProfileLocks,
   resolveMcpPackageFromCommandPath,
 } = require("../src/chrome.js");
 const {
@@ -26,7 +30,9 @@ const {
   normalizeToolPaths,
   extractRawEvalValue,
   extractSavedShotPath,
+  coerceBySchema,
 } = require("../src/cli.js");
+const { DEFAULT_RPC_TIMEOUT_MS } = require("../src/client.js");
 const { validateOwnerName, resolveOwner } = require("../src/protocol.js");
 
 const CLI_PATH = path.resolve(__dirname, "..", "src", "cli.js");
@@ -113,7 +119,47 @@ test("buildChromeArgs never injects bot-fingerprint flags", () => {
   assert.ok(args.includes("--window-size=1280,720"));
 });
 
-test("buildMcpArgs enables all 50 upstream tools, wsEndpoint auto-detection, and platform workspace", () => {
+test("repeated --disable-features / --enable-features are merged, since Chromium keeps only the last one", () => {
+  assert.deepEqual(
+    mergeFeatureFlags(["--a", "--disable-features=X,Y", "--b", "--enable-features=E", "--disable-features=Y, Z,", "--disable-features=", "--c"]),
+    ["--a", "--disable-features=X,Y,Z", "--b", "--enable-features=E", "--c"]
+  );
+  assert.deepEqual(mergeFeatureFlags(["--disable-features=", "--a"]), ["--a"]);
+  // --disable-blink-features is a different switch
+  assert.deepEqual(mergeFeatureFlags(["--disable-blink-features=Q", "--disable-features=X"]), ["--disable-blink-features=Q", "--disable-features=X"]);
+
+  const args = buildChromeArgs({ extraArgs: ["--disable-features=TranslateUI", "--disable-features=Foo"] }, 1, "/tmp/p");
+  assert.deepEqual(args.filter((a) => a.startsWith("--disable-features")), ["--disable-features=TranslateUI,Foo"]);
+  // Turning keychain protection off deletes cookies saved with it on, so it must never be a silent default.
+  assert.ok(!buildChromeArgs({}, 1, "/tmp/p").join(" ").includes("KeychainKeyProvider"));
+});
+
+test("profile locks are cleared only when no browser still holds the profile", { skip: process.platform === "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mab-lock-"));
+  const lock = path.join(dir, "SingletonLock");
+  const hasLock = () => { try { fs.readlinkSync(lock); return true; } catch { return false; } };
+  const probes = (alive, command) => ({ isAlive: () => alive, readCommand: () => command });
+  const browser = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
+  try {
+    assert.equal(findProfileHolder(dir), null);
+    fs.symlinkSync("my-host.local-4242", lock);
+    assert.equal(findProfileHolder(dir, probes(true, `${browser} --user-data-dir=${dir} --x`)), 4242);
+    assert.equal(findProfileHolder(dir, probes(true, "")), 4242);
+    // Recycled PIDs: unrelated program, browser helper, or a browser on another profile
+    assert.equal(findProfileHolder(dir, probes(true, "/usr/bin/vim notes")), null);
+    assert.equal(findProfileHolder(dir, probes(true, `${browser} Helper --type=renderer --user-data-dir=${dir}`)), null);
+    assert.equal(findProfileHolder(dir, probes(true, `${browser} --user-data-dir=/elsewhere`)), null);
+
+    assert.throws(() => clearStaleProfileLocks(dir, probes(true, `${browser} --user-data-dir=${dir}`)), /already in use by running browser process 4242/);
+    assert.ok(hasLock());
+    clearStaleProfileLocks(dir, probes(false, ""));
+    assert.ok(!hasLock());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildMcpArgs enables every practical tool category, wsEndpoint auto-detection, and platform workspace", () => {
   const posix = buildMcpArgs("http://127.0.0.1:39813", { platform: "darwin" });
   assert.ok(posix.includes("--browserUrl=http://127.0.0.1:39813"));
   assert.ok(posix.includes("--no-usage-statistics"));
@@ -123,6 +169,8 @@ test("buildMcpArgs enables all 50 upstream tools, wsEndpoint auto-detection, and
   assert.ok(posix.includes("--category-network-mocks"));
   assert.ok(posix.includes("--category-webauthn"));
   assert.ok(posix.includes("--experimental-vision"));
+  assert.ok(posix.includes("--background-new-pages"));
+  assert.ok(posix.includes("--no-devtools-comments"));
   assert.ok(posix.includes("--workspace=/"));
   assert.ok(!posix.includes("--allow-unrestricted-paths"));
 
@@ -131,7 +179,7 @@ test("buildMcpArgs enables all 50 upstream tools, wsEndpoint auto-detection, and
   assert.ok(win.includes("--allow-unrestricted-paths"));
 });
 
-test("resolveMcpPackageFromCommandPath resolves 1.13 out/Default/gen/ layout", () => {
+test("resolveMcpPackageFromCommandPath resolves the out/Default/gen/ layout", () => {
   const prefix = fs.mkdtempSync(path.join(os.tmpdir(), "mab-win-prefix-"));
   try {
     const shim = path.join(prefix, "chrome-devtools-mcp.cmd");
@@ -190,7 +238,7 @@ test("CLI alias parser normalizes commands, rejects removed background/batch opt
   const rl = parseGlobalAndCommandArgs(["reload", "1", "--ignore-cache=false", "--handle-before-unload", "dismiss", "--init-script", "window.x=1"]);
   assert.deepEqual(resolveBuiltinAlias(rl.command, rl.args, rl.globals), {
     tool: "navigate_page",
-    arguments: { pageId: 1, type: "reload", ignoreCache: false, handleBeforeUnload: "dismiss", initScript: "window.x=1" },
+    arguments: { pageId: 1, type: "reload", ignoreCache: false, handleBeforeUnload: "dismiss", initScript: "window.x=1", timeout: 30000 },
   });
 
   // fill-form key=value pairs preserve numeric-looking UID strings
@@ -227,6 +275,60 @@ test("CLI alias parser normalizes commands, rejects removed background/batch opt
   assert.equal(extractRawEvalValue('Script ran on page and returned:\n```json\n"Example Title"\n```'), "Example Title");
   assert.equal(extractSavedShotPath({ structuredContent: { savedImages: [{ filePath: "/tmp/a.png" }] } }), "/tmp/a.png");
   assert.equal(extractSavedShotPath({ text: "Took a screenshot.\nSaved screenshot to /tmp/b.png." }), "/tmp/b.png");
+});
+
+function bind(argv) {
+  const { command, args, globals } = parseGlobalAndCommandArgs(argv);
+  return resolveBuiltinAlias(command, args, globals)?.arguments;
+}
+
+test("navigation commands default to a 30s timeout unless one is given", () => {
+  for (const argv of [["open", "https://e.com"], ["goto", "1", "https://e.com"], ["reload", "1"], ["back", "1"], ["forward", "1"]]) {
+    assert.equal(bind(argv).timeout, 30000, argv[0]);
+    assert.equal(bind([...argv, "--timeout", "45000"]).timeout, 45000, argv[0]);
+  }
+  assert.equal(DEFAULT_RPC_TIMEOUT_MS, 110000);
+});
+
+test("commas split enum lists only, never free text, UIDs or file paths", () => {
+  assert.deepEqual(bind(["network", "1", "--resource-types", "fetch, xhr", "--resource-types", "document"]).resourceTypes, ["fetch", "xhr", "document"]);
+  assert.deepEqual(bind(["console", "1", "--types", "error,warn"]).types, ["error", "warn"]);
+  assert.deepEqual(bind(["wait-for", "1", "Hello, world"]).text, ["Hello, world"]);
+  assert.deepEqual(bind(["eval", "1", "(a) => a", "--args", "1_2,1_3"]).args, ["1_2,1_3"]);
+  assert.deepEqual(bind(["upload", "1", "1_2", "/tmp/a,b.png"]).filePaths, ["/tmp/a,b.png"]);
+
+  assert.deepEqual(coerceBySchema(["a,b"], { type: "array", items: { type: "string", enum: ["a", "b"] } }, "t"), ["a", "b"]);
+  assert.deepEqual(coerceBySchema(["a,b"], { type: "array", items: { type: "string" } }, "t"), ["a,b"]);
+});
+
+test("eval --source-path is read by the CLI and sent inline; remote URLs pass through", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mab-src-"));
+  try {
+    const file = path.join(dir, "fn.js");
+    fs.writeFileSync(file, "\uFEFF() => document.title;\n");
+    assert.deepEqual(bind(["eval", "1", "--source-path", file]), { pageId: 1, function: "() => document.title;\n" });
+    assert.deepEqual(bind(["eval", "1", "--source-path", pathToFileURL(file).href]).function, "() => document.title;\n");
+    assert.deepEqual(bind(["eval", "1", "--source-path", file, "--format", "script"]).format, "script");
+    assert.deepEqual(bind(["eval", "1", "--source-path", "https://e.com/a.js"]), { pageId: 1, sourcePath: "https://e.com/a.js" });
+    assert.throws(() => bind(["eval", "1", "() => 1", "--source-path", file]), /not both/);
+    assert.throws(() => bind(["eval", "1", "--source-path", path.join(dir, "nope.js")]), /Cannot read --source-path .*ENOENT/);
+
+    const script = `
+      const c = require(${JSON.stringify(CLI_PATH)});
+      const p = c.parseGlobalAndCommandArgs(["eval", "1", "--source-path", process.argv[1]]);
+      process.stdout.write(JSON.stringify(c.resolveBuiltinAlias(p.command, p.args, p.globals).arguments));`;
+    for (const source of process.platform === "win32" ? ["-"] : ["-", "/dev/stdin"]) {
+      const res = spawnSync(process.execPath, ["-e", script, source], { input: "() => 42", encoding: "utf8" });
+      assert.deepEqual(JSON.parse(res.stdout), { pageId: 1, function: "() => 42" }, res.stderr);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shot accepts --omit-background and an empty pageId explains the likely cause", () => {
+  assert.equal(bind(["shot", "1", "--omit-background"]).omitBackground, true);
+  assert.throws(() => bind(["click", "", "1_2"]), /that open probably failed; chain with &&/);
 });
 
 test("owner name validation accepts clean identifiers and rejects unsafe strings", () => {

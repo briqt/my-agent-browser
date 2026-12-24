@@ -16,7 +16,7 @@ const {
   getHomeDir,
   getSocketPath,
   getDaemonStatePath,
-  formatDuration,
+  formatBlocker,
 } = require("./protocol.js");
 const { loadConfig, parseIdleTimeout } = require("./config.js");
 const {
@@ -59,6 +59,7 @@ const READ_ONLY_TOOLS = new Set([
   "get_network_request",
   "get_css_styles",
   "performance_analyze_insight",
+  "performance_analyze_custom_track",
   "list_extensions",
   "list_webmcp_tools",
   "list_3p_developer_tools",
@@ -77,6 +78,42 @@ const READ_ONLY_TOOLS = new Set([
   "analyze_heapsnapshot_contexts",
   "close_heapsnapshot",
 ]);
+
+// Upstream reports failed navigations as ordinary text without isError.
+const NAVIGATION_FAILURE = /^Unable to (?:navigate(?: back| forward)? in|reload) the selected page: .*$/m;
+
+const STATUS_PAGES_BUDGET_MS = 2500;
+const BROWSER_EXIT_GRACE_MS = 10_000;
+const LOG_MAX_BYTES = 128 * 1024;
+
+// The CLI adds its own "Error: " prefix.
+function stripErrorPrefix(text) {
+  return String(text).replace(/^(?:Error: )+/, "");
+}
+
+function navigationFailure(toolName, text) {
+  return toolName === "navigate_page" ? NAVIGATION_FAILURE.exec(text)?.[0] || null : null;
+}
+
+// Lifecycle events only. Never pass URLs, tool arguments, page content or error messages.
+function createLifecycleLog(file, maxBytes = LOG_MAX_BYTES) {
+  return (event, fields = {}) => {
+    try {
+      const detail = Object.entries(fields).map(([k, v]) => ` ${k}=${v}`).join("");
+      fs.appendFileSync(file, `${new Date().toISOString()} pid=${process.pid} ${event}${detail}\n`, { mode: 0o600 });
+      if (fs.statSync(file).size > maxBytes) {
+        const tail = fs.readFileSync(file, "utf8").slice(-Math.floor(maxBytes / 2));
+        fs.writeFileSync(file, tail.slice(tail.indexOf("\n") + 1), { mode: 0o600 });
+      }
+    } catch {}
+  };
+}
+
+// Error messages can embed URLs or arguments, so keep only the type and source position.
+function describeCrash(err) {
+  const frame = /([\w.-]+\.js:\d+):\d+/.exec(err?.stack || "")?.[1];
+  return { error: err?.code || err?.name || "unknown", at: frame || "unknown" };
+}
 
 function isChromeError(text) {
   return Boolean(text) && CHROME_ERROR_PATTERNS.some((p) => text.includes(p));
@@ -105,11 +142,11 @@ function responseHasStaleStateError(line) {
   try { return isMcpStaleStateError(extractMessageTexts(JSON.parse(line))); } catch { return false; }
 }
 
-async function closeChromeGracefully(pid) {
+async function closeChromeGracefully(pid, graceMs = BROWSER_EXIT_GRACE_MS) {
   if (!pid || !isProcessAlive(pid)) return;
   if (process.platform === "win32") {
     try { execFileSync("taskkill", ["/PID", String(pid), "/T"], { stdio: "ignore", windowsHide: true }); } catch {}
-    const winDeadline = Date.now() + 2500;
+    const winDeadline = Date.now() + graceMs;
     while (Date.now() < winDeadline) {
       if (!isProcessAlive(pid)) break;
       await new Promise((r) => setTimeout(r, 100));
@@ -120,7 +157,7 @@ async function closeChromeGracefully(pid) {
     return;
   }
   try { process.kill(pid, "SIGTERM"); } catch {}
-  const deadline = Date.now() + 2500;
+  const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) break;
     await new Promise((r) => setTimeout(r, 100));
@@ -177,7 +214,8 @@ async function startDaemonServer() {
   let lastActivityAt = Date.now();
   let idleTimer = null;
   let shuttingDown = false;
-  let inFlightCount = 0;
+  const inFlightCalls = new Set();
+  const logEvent = createLifecycleLog(path.join(homeDir, "daemon.log"));
 
   let chromeReady = browserMode === "direct";
   let chromeLaunchPromise = null;
@@ -228,16 +266,16 @@ async function startDaemonServer() {
   function scheduleIdleTimer() {
     clearTimeout(idleTimer);
     idleTimer = null;
-    if (shuttingDown || idleTimeoutMs <= 0 || inFlightCount > 0) return;
+    if (shuttingDown || idleTimeoutMs <= 0 || inFlightCalls.size > 0) return;
     const elapsed = Date.now() - lastActivityAt;
     const remaining = Math.max(100, idleTimeoutMs - elapsed);
     idleTimer = setTimeout(() => {
-      if (inFlightCount > 0) {
+      if (inFlightCalls.size > 0) {
         scheduleIdleTimer();
         return;
       }
       if (Date.now() - lastActivityAt >= idleTimeoutMs) {
-        void shutdown();
+        void shutdown("idle-timeout");
       } else {
         scheduleIdleTimer();
       }
@@ -285,6 +323,7 @@ async function startDaemonServer() {
       managedChromePid = launched.pid;
       weLaunchedChrome = true;
       chromeReady = true;
+      logEvent("browser-started", { browserPid: launched.pid });
       writeDaemonState();
     })();
 
@@ -298,6 +337,7 @@ async function startDaemonServer() {
   async function relaunchChrome() {
     if (browserMode !== "managed" || relaunching) return;
     relaunching = true;
+    logEvent("browser-relaunch", { previousPid: managedChromePid });
     try {
       chromeReady = false;
       pageOwners.clear();
@@ -357,14 +397,22 @@ async function startDaemonServer() {
 
   function sendMcpRpc(session, method, params) {
     const id = `d-${++rpcSerial}`;
+    let settled = false;
     let resolve;
-    const promise = new Promise((done) => { resolve = done; });
+    const promise = new Promise((done) => {
+      resolve = (msg) => {
+        settled = true;
+        done(msg);
+      };
+    });
     rpcWaiters.set(id, { resolve });
     session.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     return {
       id,
       promise,
+      // Settles the caller too: a cancelled request never gets an upstream reply.
       cancel: () => {
+        if (settled) return false;
         rpcWaiters.delete(id);
         session.write(
           JSON.stringify({
@@ -373,6 +421,8 @@ async function startDaemonServer() {
             params: { requestId: id, reason: "CLI client disconnected or timed out" },
           })
         );
+        resolve({ error: { message: "Request cancelled" } });
+        return true;
       },
     };
   }
@@ -446,6 +496,19 @@ async function startDaemonServer() {
     }));
   }
 
+  // Upstream list_pages queues behind running tools, so status falls back to the
+  // registry instead of waiting for the browser to become free.
+  async function pagesForStatus() {
+    if (inFlightCalls.size > 0) return { pages: fallbackPagesFromRegistry(), live: false };
+    let timer;
+    const budget = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), STATUS_PAGES_BUDGET_MS);
+    });
+    const pages = await Promise.race([fetchLivePagesIfActive(), budget]);
+    clearTimeout(timer);
+    return pages ? { pages, live: true } : { pages: fallbackPagesFromRegistry(), live: false };
+  }
+
   async function fetchLivePagesIfActive() {
     if (browserMode === "managed" && !chromeReady) return [];
     if (browserMode === "managed" && !(await probePort(port, 1000))) {
@@ -461,6 +524,7 @@ async function startDaemonServer() {
         call.promise,
         new Promise((resolve) => setTimeout(() => resolve(null), 3500)),
       ]);
+      if (!resp) call.cancel();
       if (!resp || resp.error || resp.result?.isError) {
         return fallbackPagesFromRegistry();
       }
@@ -526,13 +590,23 @@ async function startDaemonServer() {
   }
 
   async function computeStopSafety(callerOwner = "") {
-    const rawPages = await fetchLivePagesIfActive();
+    const { pages: rawPages, live: pagesLive } = await pagesForStatus();
     const pages = enrichPages(rawPages);
     const activeOwners = buildActiveOwners(pages);
     const blockers = [];
 
-    if (inFlightCount > 0) {
-      blockers.push({ type: "in_flight", inFlightCount });
+    if (inFlightCalls.size > 0) {
+      const now = Date.now();
+      blockers.push({
+        type: "in_flight",
+        inFlightCount: inFlightCalls.size,
+        calls: [...inFlightCalls].map((c) => ({
+          tool: c.tool,
+          ...(Number.isFinite(c.pageId) ? { pageId: c.pageId } : {}),
+          ...(c.owner ? { owner: c.owner } : {}),
+          elapsedMs: now - c.startedAt,
+        })),
+      });
     }
     for (const entry of activeOwners) {
       if (entry.owner !== callerOwner) {
@@ -547,17 +621,13 @@ async function startDaemonServer() {
 
     let message = null;
     if (blockers.length > 0) {
-      const parts = blockers.map((b) =>
-        b.type === "in_flight"
-          ? `${b.inFlightCount} command(s) currently running`
-          : `owner '${b.owner}' holds page(s) [${b.pageIds.join(", ")}] (idle ${formatDuration(b.idleMs)})`
-      );
+      const parts = blockers.map(formatBlocker);
       message =
         `Refusing to stop browser: ${parts.join("; ")}. ` +
         `Close only your own tab(s) with 'my-agent-browser close-page <pageId>' and let idle timeout close the browser, ` +
         `or pass --force for an explicit stop.`;
     }
-    return { canStopSafely: blockers.length === 0, blockers, message, pages, activeOwners };
+    return { canStopSafely: blockers.length === 0, blockers, message, pages, pagesLive, activeOwners };
   }
 
   function assertPageOwner(pageId, callerOwner, force) {
@@ -565,8 +635,15 @@ async function startDaemonServer() {
     const rec = pageOwners.get(pageId);
     if (!rec || !rec.owner) return;
     if (rec.owner === (callerOwner || "")) return;
+    if (!callerOwner) {
+      throw new Error(
+        `If you opened this tab, add --owner '${rec.owner}' to this command. ` +
+        `Page ${pageId} is owned by '${rec.owner}', caller is 'unset' (an exported MY_AGENT_BROWSER_OWNER only lasts for one shell call). ` +
+        `Otherwise open your own tab with 'my-agent-browser open <url> --owner <your-name>'.`
+      );
+    }
     throw new Error(
-      `Page ${pageId} is owned by '${rec.owner}', caller is '${callerOwner || "unset"}'. ` +
+      `Page ${pageId} is owned by '${rec.owner}', caller is '${callerOwner}'. ` +
       `Open your own tab with 'my-agent-browser open <url> --owner <your-name>', ` +
       `pass --owner '${rec.owner}' only if this is your tab, or pass --force for an explicit takeover.`
     );
@@ -599,7 +676,7 @@ async function startDaemonServer() {
     return result;
   }
 
-  async function handleRpc(req, onClientClose) {
+  async function handleRpc(req, client) {
     const method = req?.method;
 
     if (method === "ping") {
@@ -634,8 +711,9 @@ async function startDaemonServer() {
         idleTimeoutMs,
         idleMs,
         willAutoCloseAt: idleTimeoutMs > 0 ? new Date(lastActivityAt + idleTimeoutMs).toISOString() : null,
-        inFlightCount,
+        inFlightCount: inFlightCalls.size,
         pages: safety.pages,
+        pagesLive: safety.pagesLive,
         activeOwners: safety.activeOwners,
         canStopSafely: safety.canStopSafely,
         stopBlockers: safety.blockers,
@@ -650,7 +728,7 @@ async function startDaemonServer() {
         return { ok: false, isError: true, blocked: true, blockers: safety.blockers, error: safety.message };
       }
       const willCloseBrowser = Boolean(browserMode === "managed" && weLaunchedChrome && managedChromePid);
-      setImmediate(() => { void shutdown(); });
+      setImmediate(() => { void shutdown(force ? "stop-forced" : "stop"); });
       return { ok: true, stopped: true, closedManagedBrowser: willCloseBrowser };
     }
 
@@ -661,6 +739,7 @@ async function startDaemonServer() {
       let cursor;
       for (let i = 0; i < 20; i++) {
         const call = sendMcpRpc(session, "tools/list", cursor ? { cursor } : {});
+        client.onClose(() => call.cancel());
         const resp = await call.promise;
         if (!resp || resp.error || !Array.isArray(resp.result?.tools)) {
           throw new Error(resp?.error?.message || "Failed to list tools from chrome-devtools-mcp");
@@ -722,7 +801,8 @@ async function startDaemonServer() {
         throw new Error("evaluate_script requires numeric pageId (or --service-worker-id)");
       }
 
-      inFlightCount++;
+      const inFlight = { tool: name, pageId: args.pageId, owner: callerOwner || lockOwner, startedAt: Date.now() };
+      inFlightCalls.add(inFlight);
       touchActivity(callerOwner || lockOwner, name);
       try {
         const isBrowserlessHeapTool =
@@ -743,8 +823,12 @@ async function startDaemonServer() {
 
         const preExistingIds = name === "new_page" ? new Set(pageOwners.keys()) : null;
 
+        // Do not start an action nobody is waiting for any more.
+        if (client.closed) return { ok: false, isError: true, error: "Request cancelled" };
         const call = sendMcpRpc(session, "tools/call", { name, arguments: args });
-        onClientClose(() => call.cancel());
+        client.onClose(() => {
+          if (call.cancel()) logEvent("call-cancelled", { tool: name, elapsedMs: Date.now() - inFlight.startedAt });
+        });
         const resp = await call.promise;
 
         const rawLine = JSON.stringify(resp);
@@ -762,11 +846,16 @@ async function startDaemonServer() {
         }
 
         if (resp.error) {
-          return { ok: false, isError: true, error: resp.error.message || "Tool call failed" };
+          return { ok: false, isError: true, error: stripErrorPrefix(resp.error.message || "Tool call failed") };
         }
 
         const result = saveInlineImages(resp.result || {});
-        const isError = Boolean(result.isError);
+        const text = (result.content || [])
+          .filter((c) => c.type === "text")
+          .map((c) => c.text)
+          .join("\n");
+        const navFailure = navigationFailure(name, text);
+        const isError = Boolean(result.isError) || Boolean(navFailure);
         const nowIso = new Date().toISOString();
 
         const livePages = syncLivePagesFromStructured(result.structuredContent);
@@ -779,7 +868,6 @@ async function startDaemonServer() {
                livePages.find((p) => p.selected)?.id)
             : undefined;
           if (!Number.isFinite(openedId) && !isError) {
-            const text = (result.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
             const m = /^(\d+):.*\[selected\]/m.exec(text);
             if (m) openedId = Number(m[1]);
           }
@@ -826,15 +914,14 @@ async function startDaemonServer() {
           enrichedPages = enrichPages(livePages);
         }
 
-        const text = (result.content || [])
-          .filter((c) => c.type === "text")
-          .map((c) => c.text)
-          .join("\n");
+        const errorText = navFailure
+          ? `${navFailure} The page may be partially loaded; check it with 'my-agent-browser snap ${args.pageId}' before continuing.`
+          : stripErrorPrefix(text) || "Tool returned an error";
 
         return {
           ok: !isError,
           isError,
-          ...(isError ? { error: text || "Tool returned an error" } : {}),
+          ...(isError ? { error: errorText } : {}),
           text,
           structuredContent: result.structuredContent || null,
           ...(Number.isFinite(openedId) ? { pageId: openedId } : {}),
@@ -842,7 +929,7 @@ async function startDaemonServer() {
           ...(enrichedPages ? { pages: enrichedPages } : {}),
         };
       } finally {
-        inFlightCount = Math.max(0, inFlightCount - 1);
+        inFlightCalls.delete(inFlight);
         lastActivityAt = Date.now();
         scheduleIdleTimer();
       }
@@ -852,9 +939,10 @@ async function startDaemonServer() {
   }
 
   let server;
-  async function shutdown() {
+  async function shutdown(reason) {
     if (shuttingDown) return;
     shuttingDown = true;
+    logEvent("daemon-stopping", { reason });
     clearTimeout(idleTimer);
     // Stop engine and managed Chrome before closing the socket so waitForDaemonExit sees freed locks/ports.
     try { mcpSession?.end(); } catch {}
@@ -890,6 +978,10 @@ async function startDaemonServer() {
     let partial = "";
     let handled = false;
     const closeCallbacks = [];
+    const client = {
+      closed: false,
+      onClose: (cb) => { if (client.closed) cb(); else closeCallbacks.push(cb); },
+    };
     const readTimer = setTimeout(() => {
       if (!handled) socket.destroy();
     }, 10_000);
@@ -898,6 +990,7 @@ async function startDaemonServer() {
     socket.on("close", () => {
       clearTimeout(readTimer);
       openSockets.delete(socket);
+      client.closed = true;
       for (const cb of closeCallbacks) {
         try { cb(); } catch {}
       }
@@ -915,7 +1008,7 @@ async function startDaemonServer() {
         let reply;
         try {
           const req = JSON.parse(line);
-          reply = await handleRpc(req, (cb) => closeCallbacks.push(cb));
+          reply = await handleRpc(req, client);
         } catch (err) {
           reply = { ok: false, isError: true, error: err.message || String(err) };
         }
@@ -942,13 +1035,18 @@ async function startDaemonServer() {
   }
 
   writeDaemonState();
+  logEvent("daemon-started", { version: VERSION, mode: browserMode });
   scheduleIdleTimer();
 
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) {
-    process.on(sig, () => { void shutdown(); });
+    process.on(sig, () => { void shutdown(sig); });
   }
-  process.on("uncaughtException", () => { void shutdown(); });
-  process.on("unhandledRejection", () => { void shutdown(); });
+  for (const kind of ["uncaughtException", "unhandledRejection"]) {
+    process.on(kind, (err) => {
+      logEvent(kind, describeCrash(err));
+      void shutdown(kind);
+    });
+  }
 
   if (typeof process.send === "function") {
     process.send({ ready: true, pid: process.pid, socketPath });
@@ -966,4 +1064,11 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startDaemonServer };
+module.exports = {
+  startDaemonServer,
+  closeChromeGracefully,
+  createLifecycleLog,
+  describeCrash,
+  navigationFailure,
+  stripErrorPrefix,
+};

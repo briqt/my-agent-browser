@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// Real headless browser E2E test against bundled chrome-devtools-mcp@1.13.0 in an isolated temp dir.
+// Real headless browser E2E test against the bundled chrome-devtools-mcp in an isolated temp dir.
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -132,7 +132,7 @@ fetch("/api/info").then(r => r.text()).then(t => {
     }
   }
 
-  // 2. Main v2.1 E2E pass (slim config, 50 default tools, open --raw, mock_network, logpoints, owner locks)
+  // 2. Main v2.1 E2E pass (slim config, default tools, open --raw, mock_network, logpoints, owner locks)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "mab-v21-e2e-"));
   const port = await freePort();
   fs.writeFileSync(
@@ -158,15 +158,17 @@ fetch("/api/info").then(r => r.text()).then(t => {
     assert.equal(doc.mcpVersion, pkg.dependencies["chrome-devtools-mcp"]);
     assert.equal(doc.mcpMatchesTestedVersion, true);
     assert.equal(doc.daemon, null);
-    console.log("✔ offline doctor verifies bundled chrome-devtools-mcp@1.13.0 without starting daemon");
+    console.log("✔ offline doctor verifies the bundled chrome-devtools-mcp without starting daemon");
 
-    // Tools discovery: all 50 upstream tools enabled by default
+    // Tools discovery: assert key tools rather than a count that changes with every upgrade
     const toolsList = await cliJson(["tools"], env);
-    assert.equal(toolsList.count, 50);
-    for (const expected of ["set_logpoints", "mock_network", "remove_network_mock", "configure_webauthn", "click_at", "get_heapsnapshot_summary"]) {
+    for (const expected of ["set_logpoints", "mock_network", "remove_network_mock", "configure_webauthn", "click_at", "get_heapsnapshot_summary", "performance_analyze_custom_track", "fill_form", "wait_for"]) {
       assert.ok(toolsList.tools.some((t) => t.name === expected), `Missing default tool: ${expected}`);
     }
-    console.log("✔ tools lists all 50 native 1.13.0 tools out of the box (zero config)");
+    for (const excluded of ["open_devtools", "get_devtools_comments", "resolve_devtools_comment", "reveal_in_devtools"]) {
+      assert.ok(!toolsList.tools.some((t) => t.name === excluded), `DevTools comments tool should be off: ${excluded}`);
+    }
+    console.log(`✔ tools lists ${toolsList.count} native tools out of the box, without DevTools comments`);
 
     // Open tab locked to owner 'agent-alpha' via --raw
     const openRaw = await cli(["open", `${baseUrl}/`, "--owner", "agent-alpha", "--raw"], env);
@@ -185,6 +187,31 @@ fetch("/api/info").then(r => r.text()).then(t => {
     assert.ok(stacks.includes("bundle.js"), `Expected custom sourceUrl bundle.js: ${stacks}`);
     console.log("✔ stealth: navigator.webdriver===false and zero pptr:/username stack leak");
 
+    // Local files and stdin get the same stack hiding as inline functions
+    const trapFile = path.join(home, "trap.js");
+    fs.writeFileSync(trapFile, "() => { window.__stacks = []; void window.honeypot; return window.__stacks; }\n");
+    const fileStacks = await cli(["eval", pageId, "--source-path", trapFile, "--raw", "--owner", "agent-alpha"], env);
+    assert.equal(fileStacks.status, 0, fileStacks.stderr);
+    assert.match(fileStacks.stdout, /bundle\.js/);
+    assert.ok(!/pptr:|trap\.js/.test(fileStacks.stdout) && !fileStacks.stdout.includes(os.homedir()), fileStacks.stdout);
+    console.log("✔ eval --source-path hides pptr: frames and local paths");
+
+    // Failed navigation exits non-zero and leaves the tab open
+    const closedPort = await freePort();
+    const badNav = await cli(["goto", pageId, `http://127.0.0.1:${closedPort}/`, "--owner", "agent-alpha"], env);
+    assert.equal(badNav.status, 1, badNav.stdout);
+    assert.match(badNav.stderr, /^Error: Unable to navigate/);
+    await cliJson(["goto", pageId, `${baseUrl}/`, "--owner", "agent-alpha"], env);
+    console.log("✔ goto exits non-zero when navigation fails");
+
+    // Timed-out command must not block stop or idle shutdown afterwards
+    const slow = await cli(["eval", pageId, "() => new Promise((r) => setTimeout(r, 3000))", "--owner", "agent-alpha", "--rpc-timeout-ms", "500"], env);
+    assert.equal(slow.status, 1);
+    const afterTimeout = await cliJson(["status", "--owner", "agent-alpha"], env);
+    assert.equal(afterTimeout.inFlightCount, 0);
+    assert.equal(afterTimeout.canStopSafely, true);
+    console.log("✔ timed-out command releases its in-flight slot");
+
     // Screenshot --raw saves PNG file automatically and returns bare path
     const shotRes = await cli(["shot", pageId, "--raw"], env);
     assert.equal(shotRes.status, 0, shotRes.stderr);
@@ -202,7 +229,7 @@ fetch("/api/info").then(r => r.text()).then(t => {
     await cliJson(["remove_network_mock", pageId, "--owner", "agent-alpha"], env);
     console.log("✔ mock_network works out of the box with zero mcp.flags config");
 
-    // 1.13.0 set_logpoints + console + --clear
+    // set_logpoints + console + --clear
     await cliJson(["logpoints", pageId, "app.js:2 'x=', x", "--owner", "agent-alpha"], env);
     await cliJson(["eval", pageId, "() => window.computeTotal(20)", "--owner", "agent-alpha"], env);
     const logs = (await cli(["console", pageId], env)).stdout;

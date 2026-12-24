@@ -9,7 +9,11 @@ const { StringDecoder } = require("node:string_decoder");
 const { getHomeDir, getSocketPath, getDaemonLockPath } = require("./protocol.js");
 const { isProcessAlive } = require("./chrome.js");
 
-const DEFAULT_RPC_TIMEOUT_MS = 65_000;
+// Stays below the common 120s agent shell limit so this CLI reports the timeout itself.
+const DEFAULT_RPC_TIMEOUT_MS = 110_000;
+const STATUS_TIMEOUT_MS = 5000;
+// Covers the daemon's 10s graceful browser shutdown.
+const DAEMON_EXIT_TIMEOUT_MS = 15_000;
 
 function sendRawRequest(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS, env = process.env } = {}) {
   const socketPath = getSocketPath(env);
@@ -68,13 +72,15 @@ function sendRawRequest(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_M
   });
 }
 
-async function inspectDaemon({ env = process.env, callerOwner = "" } = {}) {
+// A slow answer is not a stopped daemon: only a refused or dropped connection is.
+// Returns { state: "running", status } | { state: "busy" | "stopping" | "stopped" }.
+async function probeDaemon({ env = process.env, callerOwner = "", timeoutMs = STATUS_TIMEOUT_MS } = {}) {
   try {
-    const res = await sendRawRequest("status", { callerOwner }, { timeoutMs: 2500, env });
-    if (res && res.ok) return res;
-    return null;
-  } catch {
-    return null;
+    const res = await sendRawRequest("status", { callerOwner }, { timeoutMs, env });
+    if (res?.ok) return { state: "running", status: res };
+    return { state: /shutting down/i.test(res?.error || "") ? "stopping" : "busy" };
+  } catch (err) {
+    return { state: err.code === "ETIMEDOUT" ? "busy" : "stopped" };
   }
 }
 
@@ -82,8 +88,25 @@ async function isDaemonAlive(env = process.env) {
   try {
     const res = await sendRawRequest("ping", {}, { timeoutMs: 1500, env });
     return Boolean(res && res.ok);
-  } catch {
-    return false;
+  } catch (err) {
+    return err.code === "ETIMEDOUT";
+  }
+}
+
+async function pingDaemon(env) {
+  try {
+    return await sendRawRequest("ping", {}, { timeoutMs: 1500, env });
+  } catch (err) {
+    if (err.code !== "ETIMEDOUT") return null;
+  }
+  // Starting a second daemon would put two browsers on one profile, so never treat a slow one as absent.
+  try {
+    return await sendRawRequest("ping", {}, { timeoutMs: 5000, env });
+  } catch (err) {
+    if (err.code === "ETIMEDOUT") {
+      throw new Error("Browser daemon is running but not responding. Retry shortly, or run 'my-agent-browser status'.");
+    }
+    return null;
   }
 }
 
@@ -132,8 +155,12 @@ async function ensureDaemon({
   idleTimeout,
   headless,
 } = {}) {
-  const existing = await sendRawRequest("ping", {}, { timeoutMs: 1500, env }).catch(() => null);
+  const existing = await pingDaemon(env);
   if (existing && existing.ok && !existing.shuttingDown) return { started: false };
+  // Let a stopping daemon release the browser profile and socket before replacing it.
+  if (existing?.shuttingDown && !(await waitForDaemonExit(env))) {
+    throw new Error("Previous browser daemon is still shutting down. Retry shortly.");
+  }
 
   const homeDir = getHomeDir(env);
   fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
@@ -141,7 +168,7 @@ async function ensureDaemon({
   const release = tryAcquireStartupLock(lockPath);
 
   if (!release) {
-    const deadline = Date.now() + 16_000;
+    const deadline = Date.now() + 16_000 + DAEMON_EXIT_TIMEOUT_MS;
     while (Date.now() < deadline) {
       const ping = await sendRawRequest("ping", {}, { timeoutMs: 1500, env }).catch(() => null);
       if (ping && ping.ok && !ping.shuttingDown) return { started: false };
@@ -205,7 +232,7 @@ async function requestDaemon(method, params = {}, options = {}) {
   return sendRawRequest(method, params, { timeoutMs, env });
 }
 
-async function waitForDaemonExit(env = process.env, maxWaitMs = 6000) {
+async function waitForDaemonExit(env = process.env, maxWaitMs = DAEMON_EXIT_TIMEOUT_MS) {
   const start = Date.now();
   while (Date.now() - start < maxWaitMs) {
     if (!(await isDaemonAlive(env))) return true;
@@ -217,7 +244,7 @@ async function waitForDaemonExit(env = process.env, maxWaitMs = 6000) {
 module.exports = {
   DEFAULT_RPC_TIMEOUT_MS,
   sendRawRequest,
-  inspectDaemon,
+  probeDaemon,
   isDaemonAlive,
   ensureDaemon,
   requestDaemon,

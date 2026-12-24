@@ -39,20 +39,8 @@ function rewriteClientLine(line, stealth) {
   try { return JSON.stringify(msg); } catch { return line; }
 }
 
-// Always open new tabs in the background to avoid stealing OS window focus.
-function rewriteNewPageBackground(line) {
-  if (!line.includes("new_page")) return line;
-  let msg;
-  try { msg = JSON.parse(line); } catch { return line; }
-  if (msg?.method !== "tools/call" || msg.params?.name !== "new_page") return line;
-  const args = msg.params.arguments;
-  if (!args || typeof args !== "object" || Array.isArray(args)) return line;
-  args.background = true;
-  try { return JSON.stringify(msg); } catch { return line; }
-}
-
 function rewriteClientRequest(line, config) {
-  return rewriteClientLine(rewriteNewPageBackground(line), stealthConfig(config));
+  return rewriteClientLine(line, stealthConfig(config));
 }
 
 module.exports = {
@@ -61,6 +49,5 @@ module.exports = {
   stealthConfig,
   wrapStealthFunction,
   rewriteClientLine,
-  rewriteNewPageBackground,
   rewriteClientRequest,
 };

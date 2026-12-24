@@ -4,7 +4,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
+const { fileURLToPath, pathToFileURL } = require("node:url");
 const {
   VERSION,
   TESTED_MCP_VERSION,
@@ -13,18 +13,22 @@ const {
   getSocketPath,
   resolveOwner,
   formatDuration,
+  formatBlocker,
 } = require("./protocol.js");
 const { loadConfig, initConfig, parseIdleTimeout, resolveEffectiveConfig } = require("./config.js");
 const { findChrome, resolveMcpPackage } = require("./chrome.js");
 const {
   DEFAULT_RPC_TIMEOUT_MS,
   sendRawRequest,
-  inspectDaemon,
+  probeDaemon,
   ensureDaemon,
   requestDaemon,
   waitForDaemonExit,
 } = require("./client.js");
 const { checkUpdate, isUpdateDisabled } = require("./update-check.js");
+
+// Upstream defaults to 10s, which heavy or distant sites regularly exceed.
+const DEFAULT_NAVIGATION_TIMEOUT_MS = 30_000;
 
 const AUTO_UPDATE_COMMANDS = new Set(["start", "status", "pages", "list_pages", "list-pages"]);
 
@@ -81,7 +85,7 @@ Usage:
 Options:
   --owner <name>              Lock the new tab to an agent owner
   --isolated-context <name>   Open tab in a separate cookie/storage context
-  --timeout <ms>              Navigation timeout in ms
+  --timeout <ms>              Navigation timeout in ms (default: 30000; the tab is closed on timeout)
   --raw                       Print only the numeric pageId (for shell capture)
   --json                      Output structured JSON`,
   pages: `pages — List open tabs with numeric pageId, owner, and idle time
@@ -98,7 +102,9 @@ Options:
   --ignore-cache                  Bypass cache on reload
   --handle-before-unload <action> accept | dismiss
   --init-script <js>              Run JS before page scripts on next document
-  --timeout <ms>                  Navigation timeout in ms`,
+  --timeout <ms>                  Navigation timeout in ms (default: 30000)
+
+Exits non-zero when navigation fails or times out; the tab stays open, so check it with 'snap'.`,
   reload: `reload — Reload a tab
 
 Usage:
@@ -130,6 +136,7 @@ Options:
   --uid <uid>                 Capture a single element
   --format <png|jpeg|webp>    Image format (default: png)
   --quality <0-100>           Compression quality for jpeg/webp
+  --omit-background           Transparent background for png/webp (page CSS backgrounds still show)
   --raw                       Print only the saved file path`,
   fill_form: `fill-form — Fill multiple form fields in a single call
 
@@ -145,9 +152,11 @@ Usage:
 Usage:
   my-agent-browser eval <pageId> "<fn>" [options]
   my-agent-browser eval <pageId> --source-path <file.js> [options]
+  my-agent-browser eval <pageId> --source-path - [options] < file.js
 
 Options:
   --raw                       Print bare JSON/string return value for shell pipes
+  --source-path <file|->      Read the function from a local file, or from stdin with '-'
   --args <uid>                Pass snapshot element UID(s) as arguments (repeatable)
   --format <function|script>  Interpret source as function (default) or classic script
   -o / --file-path <path>     Save return value JSON to file
@@ -215,6 +224,33 @@ const PATH_FIELDS = [
   "requestFilePath",
   "responseFilePath",
 ];
+
+// Read local scripts in the CLI process: the daemon cannot see this process's stdin, and only
+// inline functions get stack-trace hiding. Remote URLs are still fetched by the browser engine.
+function inlineLocalScript(args) {
+  const { sourcePath, ...rest } = args;
+  if (typeof sourcePath !== "string") return args;
+  const isFileUrl = /^file:\/\//i.test(sourcePath);
+  if (!isFileUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(sourcePath)) return args;
+  if (rest.function !== undefined) throw new Error("eval accepts either <function> or --source-path, not both");
+
+  const fromStdin = sourcePath === "-" || sourcePath === "/dev/stdin";
+  if (fromStdin && process.stdin.isTTY) throw new Error("--source-path - expects a script piped on stdin");
+  let source;
+  try {
+    source = fs.readFileSync(fromStdin ? 0 : isFileUrl ? fileURLToPath(sourcePath) : resolveLocalPath(sourcePath), "utf8");
+  } catch (err) {
+    throw new Error(`Cannot read --source-path ${fromStdin ? "from stdin" : sourcePath}: ${err.code || err.message}`);
+  }
+  source = source.replace(/^\uFEFF/, "");
+  if (!source.trim()) throw new Error(`--source-path ${fromStdin ? "stdin" : sourcePath} is empty`);
+  return { ...rest, function: source };
+}
+
+// Only for enum lists: free text, UIDs and file paths may legitimately contain commas.
+function splitEnumList(values) {
+  return values.flatMap((v) => (typeof v === "string" ? v.split(",").map((s) => s.trim()).filter(Boolean) : [v]));
+}
 
 function toCamelCase(flagName) {
   return flagName.replace(/-([a-z0-9])/g, (_, ch) => ch.toUpperCase());
@@ -432,6 +468,7 @@ function coerceBySchema(value, propSchema, flagName) {
       arr = [value];
     }
     if (!Array.isArray(arr)) throw new Error(`--${flagName} expects an array`);
+    if (Array.isArray(itemSchema.enum)) arr = splitEnumList(arr);
     const expectsObjectItem = itemSchema.type === "object" || itemSchema.oneOf?.some((s) => s.type === "object");
     return arr.map((item) => (expectsObjectItem ? (typeof item === "string" ? JSON.parse(item) : item) : coerceBySchema(item, itemSchema, flagName)));
   }
@@ -451,7 +488,10 @@ function requirePageId(globals, positionals) {
     throw new Error("pageId is required (e.g. 'my-agent-browser pages' to list numeric page IDs)");
   }
   if (!/^\d+$/.test(String(raw))) {
-    throw new Error(`pageId must be a nonnegative integer (got ${JSON.stringify(raw)}; pass a number like 1)`);
+    throw new Error(
+      `pageId must be a nonnegative integer (got ${JSON.stringify(raw)}; pass a number like 1). ` +
+      `If it came from ID=$(my-agent-browser open ... --raw), that open probably failed; chain with && so later commands do not run without an ID.`
+    );
   }
   return Number(raw);
 }
@@ -504,9 +544,9 @@ Core Browser Commands:
   wait-for <pageId> <text...>       Wait until any text appears (--timeout <ms>, --visible)
   eval <pageId> <fn>                Run JS function in page (stealth stack hiding; --raw for pipes)
 
-DevTools Ceiling (50 upstream tools enabled out of the box):
-  console <pageId>                  List console messages (--types error)
-  network <pageId>                  List network requests (--resource-types fetch)
+DevTools Ceiling (upstream tools enabled out of the box; run 'tools' to list them):
+  console <pageId>                  List console messages (--types error,warn)
+  network <pageId>                  List network requests (--resource-types fetch,xhr)
   logpoints <pageId> <spec...>      Set source-mapped logpoints (--clear to remove all)
   <any_upstream_tool> [args...]     Call any tool directly (mock_network, lighthouse_audit, emulate,
                                     configure_webauthn, performance_start_trace, take_heapsnapshot,
@@ -531,7 +571,7 @@ Global Options:
   --page <pageId>                   Pass numeric pageId as an option instead of positional argument
   --json                            Output structured JSON on stdout
   --raw                             Bare output on open (pageId), eval (value), and shot (file path)
-  --rpc-timeout-ms <ms>             Override daemon RPC timeout (default 65000ms)
+  --rpc-timeout-ms <ms>             Override daemon RPC timeout (default 110000ms)
   --no-update-check                 Disable update checks and cached stderr notices
 
 Run 'my-agent-browser <command> --help' for details on any command or upstream tool.`);
@@ -666,7 +706,7 @@ async function runDoctor(globals) {
   const mcpInfo = resolveMcpPackage({ env: process.env });
   const skillInfo = findInstalledSkillInfo();
   const callerOwner = resolveOwner(globals.owner, process.env);
-  const daemon = await inspectDaemon({ env: process.env, callerOwner });
+  const { state: daemonState, status: daemon } = await probeDaemon({ env: process.env, callerOwner });
 
   const report = {
     version: VERSION,
@@ -683,6 +723,7 @@ async function runDoctor(globals) {
     mcpVersion: mcpInfo?.version || null,
     expectedMcpVersion: TESTED_MCP_VERSION,
     mcpMatchesTestedVersion: mcpInfo?.version === TESTED_MCP_VERSION,
+    daemonState,
     daemon: daemon
       ? {
           pid: daemon.pid,
@@ -738,6 +779,33 @@ function outputError(message, asJson, extra = {}) {
     process.stderr.write(`Error: ${message}\n`);
   }
   process.exitCode = 1;
+}
+
+const DAEMON_STATE_TEXT = {
+  busy: "Daemon: running but busy (no status reply in time; retry shortly)",
+  stopping: "Daemon: shutting down",
+};
+
+// Returns null when no daemon is running, otherwise the stop response. Failures are already printed.
+async function stopRunningDaemon(globals, callerOwner) {
+  const { state } = await probeDaemon({ env: process.env, callerOwner });
+  if (state === "stopped") return null;
+  let resp = { ok: true, stopped: true };
+  if (state !== "stopping") {
+    resp = await sendRawRequest("stop", { callerOwner, force: globals.force }, { env: process.env, timeoutMs: 10_000 });
+    if (!resp.ok) {
+      outputError(resp.error || "Failed to stop daemon", globals.json, {
+        ...(resp.blocked ? { blocked: resp.blocked } : {}),
+        ...(resp.blockers ? { blockers: resp.blockers } : {}),
+      });
+      return resp;
+    }
+  }
+  if (!(await waitForDaemonExit(process.env))) {
+    outputError("Browser daemon is still shutting down. Retry shortly.", globals.json);
+    return { ok: false };
+  }
+  return resp;
 }
 
 function outputToolResponse(resp, globals, { toolName = "" } = {}) {
@@ -813,7 +881,7 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
     if (!url) throw new Error("open requires <url> (e.g. my-agent-browser open https://example.com)");
     const args = { url: String(url) };
     if (options.isolatedContext !== undefined) args.isolatedContext = String(options.isolatedContext);
-    if (options.timeout !== undefined) args.timeout = parseStrictInt(options.timeout, "timeout");
+    args.timeout = options.timeout !== undefined ? parseStrictInt(options.timeout, "timeout") : DEFAULT_NAVIGATION_TIMEOUT_MS;
     return { tool: "new_page", arguments: args };
   }
 
@@ -834,7 +902,7 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
     if (options.ignoreCache !== undefined) args.ignoreCache = parseStrictBoolean(options.ignoreCache, "ignore-cache");
     if (options.handleBeforeUnload !== undefined) args.handleBeforeUnload = String(options.handleBeforeUnload);
     if (options.initScript !== undefined) args.initScript = String(options.initScript);
-    if (options.timeout !== undefined) args.timeout = parseStrictInt(options.timeout, "timeout");
+    args.timeout = options.timeout !== undefined ? parseStrictInt(options.timeout, "timeout") : DEFAULT_NAVIGATION_TIMEOUT_MS;
     return { tool: "navigate_page", arguments: args };
   }
 
@@ -851,7 +919,7 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
     if (options.ignoreCache !== undefined) args.ignoreCache = parseStrictBoolean(options.ignoreCache, "ignore-cache");
     if (options.handleBeforeUnload !== undefined) args.handleBeforeUnload = String(options.handleBeforeUnload);
     if (options.initScript !== undefined) args.initScript = String(options.initScript);
-    if (options.timeout !== undefined) args.timeout = parseStrictInt(options.timeout, "timeout");
+    args.timeout = options.timeout !== undefined ? parseStrictInt(options.timeout, "timeout") : DEFAULT_NAVIGATION_TIMEOUT_MS;
     return { tool: "navigate_page", arguments: args };
   }
 
@@ -882,9 +950,9 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
   if (normalized === "shot" || normalized === "screenshot" || normalized === "take_screenshot") {
     const { positionals, options } = parseSubcommandTokens(
       rawArgs,
-      new Set(["fullPage"]),
+      new Set(["fullPage", "omitBackground"]),
       new Set(),
-      new Set(["filePath", "file", "fullPage", "uid", "format", "quality"]),
+      new Set(["filePath", "file", "fullPage", "uid", "format", "quality", "omitBackground"]),
       cmd
     );
     const pageId = requirePageId(globals, positionals);
@@ -895,6 +963,7 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
     if (options.uid !== undefined) args.uid = String(options.uid);
     if (options.format !== undefined) args.format = String(options.format);
     if (options.quality !== undefined) args.quality = parseStrictNumber(options.quality, "quality");
+    if (options.omitBackground !== undefined) args.omitBackground = parseStrictBoolean(options.omitBackground, "omit-background");
     return { tool: "take_screenshot", arguments: normalizeToolPaths("take_screenshot", args) };
   }
 
@@ -1112,7 +1181,7 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
     if (!args.function && !args.sourcePath) {
       throw new Error("eval requires <function> or --source-path <file>");
     }
-    return { tool: "evaluate_script", arguments: normalizeToolPaths("evaluate_script", args) };
+    return { tool: "evaluate_script", arguments: normalizeToolPaths("evaluate_script", inlineLocalScript(args)) };
   }
 
   if (normalized === "console" || normalized === "list_console_messages") {
@@ -1125,7 +1194,7 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
     );
     const pageId = requirePageId(globals, positionals);
     const args = { pageId };
-    if (options.types !== undefined) args.types = options.types.map(String);
+    if (options.types !== undefined) args.types = splitEnumList(options.types.map(String));
     if (options.pageSize !== undefined) args.pageSize = parseStrictInt(options.pageSize, "page-size");
     if (options.pageIdx !== undefined) args.pageIdx = parseStrictInt(options.pageIdx, "page-idx");
     if (options.includePreservedMessages !== undefined) {
@@ -1148,7 +1217,7 @@ function resolveBuiltinAlias(cmd, rawArgs, globals) {
     );
     const pageId = requirePageId(globals, positionals);
     const args = { pageId };
-    if (options.resourceTypes !== undefined) args.resourceTypes = options.resourceTypes.map(String);
+    if (options.resourceTypes !== undefined) args.resourceTypes = splitEnumList(options.resourceTypes.map(String));
     if (options.pageSize !== undefined) args.pageSize = parseStrictInt(options.pageSize, "page-size");
     if (options.pageIdx !== undefined) args.pageIdx = parseStrictInt(options.pageIdx, "page-idx");
     if (options.includePreservedRequests !== undefined) {
@@ -1240,6 +1309,7 @@ async function bindDynamicTool(toolName, rawArgs, globals) {
     bound[schemaKey] = coerceBySchema(optVal, props[schemaKey], optKey);
   }
 
+  if (tool.name === "evaluate_script") bound = inlineLocalScript(bound);
   return { tool: tool.name, arguments: normalizeToolPaths(tool.name, bound) };
 }
 
@@ -1370,8 +1440,11 @@ async function main() {
   }
 
   if (command === "status") {
-    const daemon = await inspectDaemon({ env: process.env, callerOwner });
-    if (!daemon) {
+    const { state, status: daemon } = await probeDaemon({ env: process.env, callerOwner });
+    if (state === "busy" || state === "stopping") {
+      if (globals.json) console.log(JSON.stringify({ ok: true, running: true, state, canStopSafely: false }));
+      else console.log(DAEMON_STATE_TEXT[state]);
+    } else if (!daemon) {
       const idleTimeout = loaded.config.browser?.idleTimeout ?? "30m";
       const out = {
         ok: true,
@@ -1400,8 +1473,9 @@ async function main() {
             : "none"
         }`
       );
-      console.log(`Open pages: ${daemon.pages.length}`);
+      console.log(`Open pages: ${daemon.pages.length}${daemon.pagesLive === false ? " tracked (browser busy, list may be incomplete)" : ""}`);
       console.log(`Safe to stop now: ${daemon.canStopSafely ? "yes" : `no (${daemon.stopBlockers.length} blocker(s))`}`);
+      for (const blocker of daemon.stopBlockers) console.log(`  - ${formatBlocker(blocker)}`);
       if (daemon.version !== VERSION) {
         process.stderr.write(
           `Warning: running daemon version (${daemon.version}) differs from CLI (${VERSION}). Run 'my-agent-browser restart' when safe.\n`
@@ -1425,7 +1499,7 @@ async function main() {
     if (!res.started && (options.idleTimeout !== undefined || headless !== undefined)) {
       process.stderr.write("Note: daemon was already running; use 'my-agent-browser restart' to apply new launch options.\n");
     }
-    const status = await inspectDaemon({ env: process.env, callerOwner });
+    const { status } = await probeDaemon({ env: process.env, callerOwner });
     if (globals.json) {
       console.log(JSON.stringify({ ok: true, started: res.started, daemon: status }));
     } else {
@@ -1436,38 +1510,19 @@ async function main() {
       );
     }
   } else if (command === "stop") {
-    const daemon = await inspectDaemon({ env: process.env, callerOwner });
-    if (!daemon) {
+    const resp = await stopRunningDaemon(globals, callerOwner);
+    if (!resp) {
       if (globals.json) console.log(JSON.stringify({ ok: true, stopped: false, message: "Daemon is not running" }));
       else console.log("Browser daemon is not running.");
-    } else {
-      const resp = await sendRawRequest("stop", { callerOwner, force: globals.force }, { env: process.env, timeoutMs: 10_000 });
-      if (!resp.ok) {
-        outputError(resp.error || "Failed to stop daemon", globals.json, {
-          ...(resp.blocked ? { blocked: resp.blocked } : {}),
-          ...(resp.blockers ? { blockers: resp.blockers } : {}),
-        });
-        return;
-      }
-      await waitForDaemonExit(process.env, 6000);
+    } else if (resp.ok) {
       if (globals.json) console.log(JSON.stringify(resp));
       else console.log("Stopped browser daemon" + (resp.closedManagedBrowser ? " and closed managed browser." : "."));
     }
   } else if (command === "restart") {
     const { options } = parseSubcommandTokens(args, new Set(["headless", "headed"]), new Set(), new Set(["idleTimeout", "headless", "headed"]), "restart");
     if (options.idleTimeout !== undefined) parseIdleTimeout(options.idleTimeout);
-    const existing = await inspectDaemon({ env: process.env, callerOwner });
-    if (existing) {
-      const stopResp = await sendRawRequest("stop", { callerOwner, force: globals.force }, { env: process.env, timeoutMs: 10_000 });
-      if (!stopResp.ok) {
-        outputError(stopResp.error || "Refused to restart running browser", globals.json, {
-          ...(stopResp.blocked ? { blocked: stopResp.blocked } : {}),
-          ...(stopResp.blockers ? { blockers: stopResp.blockers } : {}),
-        });
-        return;
-      }
-      await waitForDaemonExit(process.env, 6000);
-    }
+    const stopped = await stopRunningDaemon(globals, callerOwner);
+    if (stopped && !stopped.ok) return;
     const headless =
       options.headed !== undefined && parseStrictBoolean(options.headed, "headed")
         ? false
@@ -1479,7 +1534,7 @@ async function main() {
       idleTimeout: options.idleTimeout,
       headless,
     });
-    const status = await inspectDaemon({ env: process.env, callerOwner });
+    const { status } = await probeDaemon({ env: process.env, callerOwner });
     if (globals.json) console.log(JSON.stringify({ ok: true, restarted: true, daemon: status }));
     else console.log(`Restarted browser daemon (PID ${status?.pid}, idleTimeout=${status?.idleTimeout}).`);
   } else if (command === "tools") {
@@ -1590,4 +1645,6 @@ module.exports = {
   normalizeToolPaths,
   extractRawEvalValue,
   extractSavedShotPath,
+  inlineLocalScript,
+  coerceBySchema,
 };

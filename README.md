@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-blue)]()
 
-Stealth, managed Chrome DevTools **CLI + Skill** for AI agents, built on [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) **1.13.0**.
+Stealth, managed Chrome DevTools **CLI + Skill** for AI agents, built on [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) **1.17.0**.
 
 **[中文文档](README_CN.md)**
 
@@ -23,12 +23,12 @@ Stealth, managed Chrome DevTools **CLI + Skill** for AI agents, built on [chrome
 - **Per-tab `owner` locks** (`--owner <name>` / `MY_AGENT_BROWSER_OWNER`): Lock tabs on `open` or `claim`, inspect active owners and `canStopSafely` via `pages` and `status`, and prevent other agents from mutating your tabs or stopping Chrome mid-task.
 - **Always background new tabs**: `open` always creates tabs in the background without stealing OS window focus.
 - **On-demand launch & idle auto-close** (`browser.idleTimeout`): Daemon and Chrome start only when needed and auto-close after `"30m"` of inactivity (set `"never"` or `0` to keep Chrome open). External `browserUrl` browsers (`http://` or `ws://`) are never closed.
-- **Self-healing**: Probes CDP before relaunching crashed browsers, cleans stale `SingletonLock` files, and hot-replaces stale engine subprocesses without replaying mutations.
+- **Self-healing**: Probes CDP before relaunching crashed browsers, cleans stale `SingletonLock` files (never those of a running browser), and hot-replaces stale engine subprocesses without replaying mutations.
 
-### 3. Ergonomic Daily Commands + All 50 DevTools Tools Ready Out of the Box
+### 3. Ergonomic Daily Commands + Upstream DevTools Tools Ready Out of the Box
 - Concise commands (`open --raw`, `pages`, `goto`, `snap`, `shot --raw`, `click`, `click-at`, `fill`, `fill-form`, `wait-for`, `eval --raw`, `console`, `network`, `logpoints`).
 - Fixes upstream CLI gaps (restores `fill-form` and `wait-for`, normalizes `<pageId>` order, saves screenshots to files instead of dumping base64, provides offline `<tool> --help`).
-- **50 upstream tools enabled with zero config**: Includes `mock_network`, `remove_network_mock`, `configure_webauthn`, `click_at`, `lighthouse_audit`, `set_logpoints`, `performance_start_trace`, `emulate`, `screencast_start`, and `take_heapsnapshot` + all 13 offline V8 heap analysis tools.
+- **Upstream tools enabled with zero config** (list them with `my-agent-browser tools`): Includes `mock_network`, `remove_network_mock`, `configure_webauthn`, `click_at`, `lighthouse_audit`, `set_logpoints`, `performance_start_trace`, `emulate`, `screencast_start`, and `take_heapsnapshot` + the offline V8 heap analysis tools.
 
 ## Install
 
@@ -56,11 +56,13 @@ my-agent-browser doctor --json
 ID=$(my-agent-browser open "https://example.com" --owner agent-1 --raw)
 my-agent-browser pages
 my-agent-browser snap "$ID"
-my-agent-browser eval "$ID" "() => document.title" --raw
+my-agent-browser eval "$ID" "() => document.title" --owner agent-1 --raw
 my-agent-browser shot "$ID" /tmp/example.png
 my-agent-browser status
 my-agent-browser close-page "$ID" --owner agent-1
 ```
+
+Once a tab is opened with `--owner`, repeat the same `--owner` on every command that changes it, including `eval` and `goto`.
 
 ## Configuration
 

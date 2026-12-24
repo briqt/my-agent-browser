@@ -57,6 +57,9 @@ my-agent-browser eval 1 "() => { const gl = document.createElement('canvas').get
 | `--disable-gpu` | Kills WebGL entirely unless paired with `--enable-unsafe-swiftshader`. |
 | `--hide-scrollbars` | Makes `offsetWidth - clientWidth` report `0` where every real desktop Chrome (headless included) reports `15`. |
 
+Repeated `--disable-features=` (or `--enable-features=`) entries are merged into one, because
+Chromium keeps only the last occurrence.
+
 ## Flags that are safe
 
 Measured identical to bare Chrome across `navigator.*`, WebGL, canvas, audio,
@@ -112,4 +115,5 @@ at eval.js:1:66
 
 - Set `"stealth": { "evaluateScript": false }` while debugging script line numbers, then `my-agent-browser restart`.
 - Custom `//# sourceURL=` inside a function opts that single call out.
-- Classic scripts (`--format script`) and file sources (`--source-path`) pass straight through to upstream without rewriting.
+- Local `--source-path` files and stdin (`--source-path -`) are read by the CLI and rewritten like inline functions.
+- Classic scripts (`--format script`) and `http(s)://` source URLs pass straight through to upstream without rewriting.

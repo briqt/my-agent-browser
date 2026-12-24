@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.3.0 — 2026-12-24
+
+### Behavior Changes
+
+- **Failed navigation now exits non-zero**: `goto`, `reload`, `back`, and `forward` previously printed `Unable to navigate...` and exited `0`, so `&&` chains kept acting on the wrong page.
+- **Longer default timeouts**: navigation waits 30s (was 10s); the client RPC timeout is 110s (was 65s), just under the common 120s agent shell limit.
+
+### Fixes
+
+- **In-flight leak**: a command that timed out or whose CLI was killed stayed counted as running forever, which disabled `idleTimeout` and blocked `stop` / `restart`.
+- **`status`, `stop`, and `restart` while busy**: a slow reply is no longer reported as a stopped daemon. `status` answers immediately while commands run, and `restart` no longer claims success without restarting.
+- **`eval --source-path`**: local files are read by the CLI, so they get stack-trace hiding, and `--source-path -` reads stdin.
+- **Profile safety**: the browser gets 10s (was 2.5s) to exit before being killed, `SingletonLock` files of a running browser are never removed, and a new daemon waits for the previous one to exit.
+- **Repeated `--disable-features=` / `--enable-features=` flags are merged** instead of the last one silently winning.
+- Remove the doubled `Error: Error:` prefix.
+
+### Improvements
+
+- Upgrade to `chrome-devtools-mcp@1.17.0`, adding `performance_analyze_custom_track` and `shot --omit-background`. The DevTools comments tools are turned off because they open a focused window.
+- `status` names each stop blocker, including the running tool and its elapsed time.
+- Enum lists accept commas: `--types error,warn`, `--resource-types fetch,xhr`.
+- Clearer errors for a missing `--owner` and an empty `pageId`. Owner locks are as strict as before.
+- Add a small, size-limited `daemon.log` with lifecycle events only (no URLs or arguments).
+- Docs: fix examples that omitted `--owner`, and add guidance on `PATH` in non-login shells, `.network-response` files, responsive screenshots, and the macOS profile encryption message.
+
 ## v2.2.0 — 2026-11-22
 
 ### Config Comes Only From the User Directory

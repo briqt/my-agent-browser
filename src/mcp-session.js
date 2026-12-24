@@ -33,6 +33,8 @@ class McpSession extends EventEmitter {
     try { request = JSON.parse(line); } catch {}
     if (request?.method === "initialize") this.initialize = request;
     if (request?.method === "notifications/initialized") this.initialized = line;
+    // Upstream never answers a cancelled request, so stop tracking it here as well.
+    if (request?.method === "notifications/cancelled") this.pending.delete(request.params?.requestId);
     if (this.recovering) {
       if (request?.id != null && !request.method) this.child.stdin.write(line + "\n");
       else this.queue.push(line);

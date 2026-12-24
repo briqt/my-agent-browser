@@ -5,9 +5,9 @@
 The accessibility tree already includes visible text and link `url="..."` attributes:
 
 ```bash
-ID=$(my-agent-browser open "https://news.example.com" --owner scraper --raw)
-my-agent-browser wait-for "$ID" "Latest"
-my-agent-browser snap "$ID"
+ID=$(my-agent-browser open "https://news.example.com" --owner scraper --raw) && \
+  my-agent-browser wait-for "$ID" "Latest" && \
+  my-agent-browser snap "$ID"
 ```
 
 For heavy pages (200+ items), write the snapshot to disk and filter with standard Unix tools:
@@ -23,16 +23,16 @@ Navigating directly to `?page=N` avoids stale UIDs and resumes cleanly:
 
 ```bash
 for page in 1 2 3; do
-  my-agent-browser goto "$ID" "https://shop.example.com/products?page=${page}"
-  my-agent-browser wait-for "$ID" "Products"
-  my-agent-browser snap "$ID" "/tmp/products-p${page}.txt"
+  my-agent-browser goto "$ID" "https://shop.example.com/products?page=${page}" --owner scraper && \
+    my-agent-browser wait-for "$ID" "Products" && \
+    my-agent-browser snap "$ID" "/tmp/products-p${page}.txt"
 done
 ```
 
 ## Pattern 3: Lazy-Loaded / Infinite-Scroll Content
 
 ```bash
-my-agent-browser press "$ID" End
+my-agent-browser press "$ID" End --owner scraper
 my-agent-browser wait-for "$ID" "Load more"
 my-agent-browser snap "$ID" /tmp/feed.txt
 ```

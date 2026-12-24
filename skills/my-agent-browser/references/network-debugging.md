@@ -6,7 +6,7 @@ Inspect live requests/responses and override responses per page — all network 
 
 | Command | Purpose |
 |---|---|
-| `my-agent-browser network <pageId> [--resource-types <type...>]` | List captured requests (`list_network_requests`) |
+| `my-agent-browser network <pageId> [--resource-types <type,...>]` | List captured requests (`list_network_requests`) |
 | `my-agent-browser get_network_request <pageId> --reqid <id>` | Inspect full headers, bodies, and timing (`--request-file-path` / `--response-file-path`) |
 
 Supported `--resource-types`: `document`, `stylesheet`, `image`, `media`, `font`, `script`, `texttrack`, `xhr`, `fetch`, `prefetch`, `eventsource`, `manifest`, `signedexchange`, `ping`, `cspviolationreport`, `preflight`, `fedcm`, `other`.
@@ -14,9 +14,11 @@ Supported `--resource-types`: `document`, `stylesheet`, `image`, `media`, `font`
 ```bash
 my-agent-browser goto 1 "https://app.example.com/dashboard"
 my-agent-browser click 1 1_20
-my-agent-browser network 1 --resource-types fetch --resource-types xhr
-my-agent-browser get_network_request 1 --reqid 7 --response-file-path /tmp/api-err.json
+my-agent-browser network 1 --resource-types fetch,xhr
+my-agent-browser get_network_request 1 --reqid 7 --response-file-path /tmp/api-err.network-response
 ```
+
+The engine always saves bodies as `.network-response` / `.network-request`, replacing any other extension you pass (`api-err.json` becomes `api-err.network-response`). Read the file from the path printed by the command.
 
 Binary request/response bodies are preserved byte-for-byte when saved to disk.
 

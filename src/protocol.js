@@ -98,6 +98,16 @@ function formatDuration(ms) {
   return min > 0 ? `${hours}h ${min}m` : `${hours}h`;
 }
 
+function formatBlocker(blocker) {
+  if (blocker.type === "in_flight") {
+    const calls = (blocker.calls || []).map(
+      (c) => `${c.tool}${c.pageId !== undefined ? ` on page ${c.pageId}` : ""}, ${formatDuration(c.elapsedMs)}`
+    );
+    return `${blocker.inFlightCount} command(s) currently running${calls.length ? ` (${calls.join("; ")})` : ""}`;
+  }
+  return `owner '${blocker.owner}' holds page(s) [${blocker.pageIds.join(", ")}] (idle ${formatDuration(blocker.idleMs)})`;
+}
+
 module.exports = {
   SKILL_NAME,
   VERSION,
@@ -113,4 +123,5 @@ module.exports = {
   validateOwnerName,
   resolveOwner,
   formatDuration,
+  formatBlocker,
 };

@@ -64,6 +64,6 @@ my-agent-browser eval 1 "async () => { const deadline = Date.now() + 10000; whil
 - **Do not reload inside an async `eval`**: Calling `location.reload()` and awaiting inside the same script destroys its execution context. Run `my-agent-browser reload <pageId>` first, then `eval` in a separate command.
 - **No TypeScript syntax**: Pass valid JS (`() => window.__DATA__`), never `(window as any).__DATA__`.
 - **Classic scripts & local files**:
-  - `--source-path /path/to/fn.js` loads a JS file; `--file-path /tmp/out.json` writes output to disk.
+  - `--source-path /path/to/fn.js` loads a local JS file and `--source-path -` reads it from stdin (`my-agent-browser eval 1 --source-path - --raw < fn.js`); `--file-path /tmp/out.json` writes output to disk.
   - `--format script` evaluates classic top-level JS statements instead of invoking a function.
-  - Inline functions automatically receive `stealth.evaluateScript` stack-trace hiding; `--format script` and `--source-path` run unmodified upstream.
+  - Functions passed inline, from a local file, or from stdin automatically receive `stealth.evaluateScript` stack-trace hiding; `--format script` and `http(s)://` source URLs run unmodified upstream.

@@ -41,8 +41,8 @@ Switch to **"篇名"** (title) search for exact matching, and search only the ma
 URL pattern: `https://www.mdpi.com/{ISSN}/{volume}/{issue}/{article_number}`
 
 ```bash
-my-agent-browser open "https://www.mdpi.com/2071-1050/..." --owner paper-dl
-my-agent-browser eval 2 "() => document.querySelector('a[href*=\"/pdf\"]')?.href ?? null" --raw
+ID=$(my-agent-browser open "https://www.mdpi.com/2071-1050/..." --owner paper-dl --raw) && \
+  my-agent-browser eval "$ID" "() => document.querySelector('a[href*=\"/pdf\"]')?.href ?? null" --owner paper-dl --raw
 # Navigate to that PDF URL to trigger browser download with session cookies
 ```
 
@@ -51,7 +51,7 @@ my-agent-browser eval 2 "() => document.querySelector('a[href*=\"/pdf\"]')?.href
 Search exact titles in quotes and look for `[PDF]` links on the right side. When a PDF renders inline instead of downloading, trigger download with:
 
 ```bash
-my-agent-browser eval 2 "() => { const a = document.createElement('a'); a.href = window.location.href; a.download = 'paper.pdf'; document.body.appendChild(a); a.click(); a.remove(); return 'triggered'; }" --raw
+my-agent-browser eval "$ID" "() => { const a = document.createElement('a'); a.href = window.location.href; a.download = 'paper.pdf'; document.body.appendChild(a); a.click(); a.remove(); return 'triggered'; }" --owner paper-dl --raw
 ```
 
 ## Verifying References Against Hallucination

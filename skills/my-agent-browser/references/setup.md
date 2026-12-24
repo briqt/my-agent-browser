@@ -12,7 +12,7 @@ npm i -g github:briqt/my-agent-browser --install-links
 npx skills add briqt/my-agent-browser -g -y
 ```
 
-`chrome-devtools-mcp@1.13.0` is bundled inside `my-agent-browser`. No separate install or MCP client configuration is required.
+A tested `chrome-devtools-mcp` is bundled inside `my-agent-browser`. No separate install or MCP client configuration is required.
 
 Optional first-time config init and offline check:
 
@@ -20,6 +20,15 @@ Optional first-time config init and offline check:
 my-agent-browser config init
 my-agent-browser doctor --json
 ```
+
+### `command not found` in Non-Login Shells
+
+With Node version managers (nvm, fnm), the global npm `bin` directory is added to `PATH` by shell startup files, which non-interactive shells such as `ssh host '<command>'`, cron, or some agent runners do not read. Find it with `dirname "$(command -v my-agent-browser)"` in a normal terminal, then either:
+
+- add that directory to `PATH` in a file non-interactive shells do read (`~/.zshenv` for zsh; for bash, near the top of `~/.bashrc`, before any "not interactive" early return), or
+- run through a login shell: `ssh host 'bash -lc "my-agent-browser status"'`.
+
+Version-specific directories change when you switch Node versions, so update the entry then.
 
 ### Upgrading from v1.x (MCP Era)
 
@@ -79,7 +88,7 @@ Inspect effective settings with `my-agent-browser config show` and apply edits w
 | `browser.display` | Linux fallback `DISPLAY` value when unset (WSLg is auto-detected) | `""` |
 | `browser.debuggingPort` | Local Chrome remote debugging port | `39813` |
 | `browser.browserUrl` | Existing Chrome CDP HTTP (`http://127.0.0.1:9222`) or WebSocket (`ws://...`) URL. Never launches or closes external Chrome | `""` |
-| `browser.extraArgs` | Extra Chrome startup flags | Vetted 12-flag set |
+| `browser.extraArgs` | Extra Chrome startup flags; replaces the default set. Repeated `--disable-features=` / `--enable-features=` entries are merged | Vetted flag set |
 | `stealth.evaluateScript` | Rewrite inline `eval` functions so stack traces hide `pptr:` and local paths | `true` |
 | `stealth.sourceUrl` | Source URL token shown in rewritten `eval` stack traces | `"eval.js"` |
 | `disable_update_check` | Disable CLI update checks and cached stderr notices | `false` |
@@ -88,7 +97,7 @@ Inspect effective settings with `my-agent-browser config show` and apply edits w
 
 - **On-demand launch**: Daemon and Chrome start only when a browser command is invoked (offline heap analysis tools, `status`, `doctor`, and `--help` never launch Chrome).
 - **Background new tabs**: `open` / `new_page` always opens tabs in the background without stealing OS window focus.
-- **All 50 DevTools tools enabled**: Navigation, Input (including `click_at`), Snapshots/Screenshots, `evaluate_script`, `set_logpoints`, Console, Network, Network Mocks (`mock_network` / `remove_network_mock`), Performance, Lighthouse, Emulation, Screencast, WebAuthn (`configure_webauthn`), and V8 Heap Snapshot capture + all 13 offline heap analysis tools are enabled out of the box.
+- **Upstream DevTools tools enabled**: Navigation, Input (including `click_at`), Snapshots/Screenshots, `evaluate_script`, `set_logpoints`, Console, Network, Network Mocks (`mock_network` / `remove_network_mock`), Performance, Lighthouse, Emulation, Screencast, WebAuthn (`configure_webauthn`), and V8 Heap Snapshot capture + the offline heap analysis tools are enabled out of the box.
 
 ### Idle Timeout (`browser.idleTimeout`)
 

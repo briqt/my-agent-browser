@@ -13,18 +13,19 @@ const {
   stealthConfig,
   wrapStealthFunction,
   rewriteClientLine,
-  rewriteNewPageBackground,
   rewriteClientRequest,
 } = require("../src/stealth.js");
 const { McpSession } = require("../src/mcp-session.js");
 
-test("SOURCE_URL_REGEX stays identical to bundled chrome-devtools-mcp 1.13.0 puppeteer", () => {
+test("SOURCE_URL_REGEX stays identical to the bundled puppeteer", () => {
   const pkgJson = require.resolve("chrome-devtools-mcp/package.json");
-  const tpFile = path.join(path.dirname(pkgJson), "out", "Default", "gen", "src", "third_party", "index.js");
-  const tpSource = fs.readFileSync(tpFile, "utf8");
-  const match = tpSource.match(/SOURCE_URL_REGEX\s*=\s*([^\n;]+)/);
-  assert.ok(match, "Could not locate SOURCE_URL_REGEX in bundled third_party/index.js");
-  assert.equal(match[1].trim(), SOURCE_URL_REGEX.toString());
+  // Upstream moves and minifies this bundle between releases, so match the literal, not its name or file.
+  const tpDir = path.join(path.dirname(pkgJson), "out", "Default", "gen", "src", "third_party");
+  const bundles = fs.readdirSync(tpDir).filter((f) => f.endsWith(".js"));
+  assert.ok(
+    bundles.some((f) => fs.readFileSync(path.join(tpDir, f), "utf8").includes(SOURCE_URL_REGEX.toString())),
+    `SOURCE_URL_REGEX literal not found in third_party/{${bundles.join(",")}}`
+  );
   assert.ok(SOURCE_URL_REGEX.test(wrapStealthFunction("() => 1", "eval.js")));
 });
 
@@ -37,7 +38,7 @@ test("wrapStealthFunction preserves args, return values, and sync/async errors",
   await assert.rejects(() => throwing(), /boom/);
 });
 
-test("rewriteClientRequest rewrites inline eval and unconditionally forces background: true on new_page", () => {
+test("rewriteClientRequest rewrites inline eval only", () => {
   const evalCall = JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
@@ -56,22 +57,14 @@ test("rewriteClientRequest rewrites inline eval and unconditionally forces backg
   });
   assert.equal(rewriteClientLine(classicCall, stealthConfig({})), classicCall);
 
-  // new_page ALWAYS gets background: true, even without config or when caller passed false
+  // --background-new-pages removes "background" from the upstream schema, so new_page must stay untouched
   const newPageCall = JSON.stringify({
     jsonrpc: "2.0",
     id: 3,
     method: "tools/call",
     params: { name: "new_page", arguments: { url: "https://example.com" } },
   });
-  assert.equal(JSON.parse(rewriteNewPageBackground(newPageCall)).params.arguments.background, true);
-
-  const explicitFg = JSON.stringify({
-    jsonrpc: "2.0",
-    id: 4,
-    method: "tools/call",
-    params: { name: "new_page", arguments: { url: "https://example.com", background: false } },
-  });
-  assert.equal(JSON.parse(rewriteClientRequest(explicitFg, {})).params.arguments.background, true);
+  assert.equal(rewriteClientRequest(newPageCall, {}), newPageCall);
 });
 
 function fakeChild(onInput) {
@@ -88,6 +81,15 @@ function fakeChild(onInput) {
   });
   return child;
 }
+
+test("McpSession stops tracking a cancelled request", () => {
+  const session = new McpSession({ spawnChild: () => fakeChild(() => {}) });
+  session.write(JSON.stringify({ jsonrpc: "2.0", id: "a", method: "tools/call", params: { name: "hang" } }));
+  assert.equal(session.pending.size, 1);
+  session.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "a" } }));
+  assert.equal(session.pending.size, 0);
+  session.end();
+});
 
 test("McpSession replaces stale child, replays initialize, and never replays mutations", async () => {
   let spawns = 0;

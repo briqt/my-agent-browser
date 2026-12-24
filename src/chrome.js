@@ -140,6 +140,32 @@ function findChrome() {
   return null;
 }
 
+// Chromium keeps only the last occurrence of a repeated switch, so a second
+// --disable-features / --enable-features would silently drop the first one.
+function mergeFeatureFlags(args) {
+  const out = [];
+  const merged = new Map();
+  for (const arg of args) {
+    const match = typeof arg === "string" ? /^(--(?:disable|enable)-features)=(.*)$/s.exec(arg) : null;
+    if (!match) {
+      out.push(arg);
+      continue;
+    }
+    const [, flag, list] = match;
+    if (!merged.has(flag)) {
+      merged.set(flag, { index: out.length, names: new Set() });
+      out.push(null);
+    }
+    for (const name of list.split(",")) {
+      if (name.trim()) merged.get(flag).names.add(name.trim());
+    }
+  }
+  for (const [flag, { index, names }] of merged) {
+    out[index] = names.size > 0 ? `${flag}=${[...names].join(",")}` : null;
+  }
+  return out.filter((arg) => arg !== null);
+}
+
 function buildChromeArgs(b = {}, port, userDataDir) {
   const args = [
     `--remote-debugging-port=${port}`,
@@ -166,7 +192,7 @@ function buildChromeArgs(b = {}, port, userDataDir) {
     args.push("about:blank");
   }
 
-  return args;
+  return mergeFeatureFlags(args);
 }
 
 function buildChromeEnv(browserConfig = {}, baseEnv = process.env) {
@@ -186,6 +212,53 @@ function buildChromeEnv(browserConfig = {}, baseEnv = process.env) {
     }
   }
   return env;
+}
+
+function readProcessCommand(pid) {
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+// On POSIX, SingletonLock is a symlink to "<hostname>-<pid>". The hostname is ignored
+// because it changes with the network on macOS. A live PID only counts as the holder
+// when it is a main browser process on this profile, so a recycled PID cannot block startup.
+function findProfileHolder(userDataDir, { isAlive = isProcessAlive, readCommand = readProcessCommand } = {}) {
+  if (process.platform === "win32") return null;
+  let target;
+  try {
+    target = fs.readlinkSync(path.join(userDataDir, "SingletonLock"));
+  } catch {
+    return null;
+  }
+  const match = /-(\d+)$/.exec(target);
+  const pid = match ? Number(match[1]) : 0;
+  if (!pid || !isAlive(pid)) return null;
+  const command = readCommand(pid);
+  if (!command) return pid;
+  if (/\s--type=/.test(command) || !/chrom|edge|brave|\barc\b/i.test(command)) return null;
+  if (!command.includes("--user-data-dir=")) return pid;
+  let realDir = userDataDir;
+  try { realDir = fs.realpathSync(userDataDir); } catch {}
+  return command.includes(userDataDir) || command.includes(realDir) ? pid : null;
+}
+
+function clearStaleProfileLocks(userDataDir, probes) {
+  const holder = findProfileHolder(userDataDir, probes);
+  if (holder) {
+    throw new Error(
+      `Browser profile "${userDataDir}" is already in use by running browser process ${holder}. ` +
+      `Close that browser first; its lock files were left untouched to avoid corrupting the profile.`
+    );
+  }
+  for (const lockName of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+    try { fs.unlinkSync(path.join(userDataDir, lockName)); } catch {}
+  }
 }
 
 function launchChrome(config, port, env = process.env) {
@@ -208,9 +281,7 @@ function launchChrome(config, port, env = process.env) {
   }
 
   fs.mkdirSync(userDataDir, { recursive: true });
-  for (const lockName of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
-    try { fs.unlinkSync(path.join(userDataDir, lockName)); } catch {}
-  }
+  clearStaleProfileLocks(userDataDir);
 
   const args = buildChromeArgs(b, port, userDataDir);
   const childEnv = buildChromeEnv(b, env);
@@ -310,6 +381,9 @@ function buildMcpArgs(browserUrl, { platform = process.platform } = {}) {
     "--category-network-mocks",
     "--category-webauthn",
     "--experimental-vision",
+    "--background-new-pages",
+    // Human-in-the-loop DevTools comments open a focused window; not useful for automation.
+    "--no-devtools-comments",
     platform === "win32" ? "--allow-unrestricted-paths" : "--workspace=/",
   ];
 }
@@ -336,8 +410,11 @@ module.exports = {
   probePort,
   waitForPort,
   findChrome,
+  mergeFeatureFlags,
   buildChromeArgs,
   buildChromeEnv,
+  findProfileHolder,
+  clearStaleProfileLocks,
   launchChrome,
   resolveBinFromPackageJson,
   resolveMcpPackageFromCommandPath,

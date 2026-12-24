@@ -1,6 +1,6 @@
 # Advanced DevTools Workflows
 
-All **50 Chrome DevTools tools** from `chrome-devtools-mcp@1.13.0` are enabled out of the box — zero configuration required. Run `my-agent-browser tools` to list them by category, or `my-agent-browser <tool> --help` offline for exact parameter schemas.
+The practical Chrome DevTools tools from the bundled `chrome-devtools-mcp` are enabled out of the box — zero configuration required. Run `my-agent-browser tools` to list them by category, or `my-agent-browser <tool> --help` offline for exact parameter schemas.
 
 ## 1. Source-Mapped Logpoints (`logpoints` / `set_logpoints`)
 
@@ -18,7 +18,7 @@ Logpoints survive reloads and navigations until cleared or the tab is closed.
 ## 2. Console & CSS Inspection
 
 ```bash
-my-agent-browser console 1 --types error --types warn
+my-agent-browser console 1 --types error,warn
 my-agent-browser get_console_message 1 3
 my-agent-browser get_css_styles 1 1_4
 ```
@@ -42,6 +42,7 @@ my-agent-browser performance_start_trace 1 --no-reload --no-auto-stop
 my-agent-browser click 1 1_42
 my-agent-browser performance_stop_trace 1
 my-agent-browser performance_analyze_insight 1 NAVIGATION_0 LCPBreakdown
+my-agent-browser performance_analyze_custom_track --help   # summarize custom tracks added by the page
 ```
 
 ## 5. Lighthouse Audits
@@ -57,8 +58,11 @@ Each `emulate` call replaces previous emulation settings (except `--extra-http-h
 
 ```bash
 my-agent-browser emulate 1 --network-conditions "Slow 3G" --cpu-throttling-rate 4 --color-scheme dark
+my-agent-browser emulate 1 --viewport 390x844x3,mobile,touch   # responsive layout for this tab only
 my-agent-browser emulate 1   # reset to defaults
 ```
+
+Prefer `emulate --viewport` over `resize_page` for responsive screenshots: `resize_page` changes the shared browser window, so it also resizes tabs other agents are using.
 
 ## 7. Screencast Recording (Built-In, No ffmpeg Required)
 
@@ -70,7 +74,7 @@ my-agent-browser screencast_stop 1
 
 ## 8. Heap Snapshots & Offline Memory Analysis
 
-Capture a heap snapshot from a live tab and analyze `.heapsnapshot` files directly (the 13 analysis tools work without launching Chrome):
+Capture a heap snapshot from a live tab and analyze `.heapsnapshot` files directly (the analysis tools work without launching Chrome):
 
 ```bash
 my-agent-browser take_heapsnapshot 1 /tmp/before.heapsnapshot
